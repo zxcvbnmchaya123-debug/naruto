@@ -1,0 +1,140 @@
+import cv2
+import mediapipe as mp
+import math
+import random
+import pygame
+import numpy as np
+
+# 1. เริ่มระบบเสียง
+pygame.mixer.init()
+try:
+    pygame.mixer.music.load("effect.mp3")
+except:
+    print("ไม่พบไฟล์เสียง effect.mp3")
+
+# 2. ตั้งค่า MediaPipe
+mp_hands = mp.solutions.hands
+hands = mp_hands.Hands(
+    static_image_mode=False,
+    max_num_hands=2,
+    min_detection_confidence=0.6,
+    min_tracking_confidence=0.6
+)
+
+# 3. เปิดกล้อง
+cap = cv2.VideoCapture(0)
+
+# ตัวแปรควบคุมคาถาแยกเงา
+shadow_clones_pos = []  # เก็บตำแหน่งร่างแยก
+effect_active = False   # สถานะเปิดใช้คาถา
+sound_played = False    # เช็คเสียง
+smoke_radius = 0        # รัศมีเอฟเฟคควันกระจาย
+
+print("=== คาถาแยกเงาพันร่าง! ประสานอินพนมมือเพื่อร่ายคาถา (กด 'q' เพื่อปิด) ===")
+
+while cap.isOpened():
+    success, frame = cap.read()
+    if not success:
+        break
+
+    frame = cv2.flip(frame, 1)
+    h, w, c = frame.shape
+    
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    results = hands.process(rgb_frame)
+
+    is_praying = False
+
+    # 4. ตรวจจับการประสานอิน (พนมมือชิดกัน)
+    if results.multi_hand_landmarks and len(results.multi_hand_landmarks) == 2:
+        hand1 = results.multi_hand_landmarks[0].landmark
+        hand2 = results.multi_hand_landmarks[1].landmark
+
+        # ดึงจุดปลายนิ้วกลาง (ID 12) และ ข้อมือ (ID 0)
+        h1_tip, h2_tip = hand1[12], hand2[12]
+        h1_wrist, h2_wrist = hand1[0], hand2[0]
+
+        dist_tip = math.hypot(h1_tip.x - h2_tip.x, h1_tip.y - h2_tip.y)
+        dist_wrist = math.hypot(h1_wrist.x - h2_wrist.x, h1_wrist.y - h2_wrist.y)
+
+        # ระยะพิกัดเข้าใกล้กันมากพอ
+        if dist_tip < 0.12 and dist_wrist < 0.12:
+            is_praying = True
+
+    # 5. ประมวลผลเมื่อร่ายคาถาสำเร็จ
+    if is_praying:
+        if not effect_active:
+            effect_active = True
+            smoke_radius = 10 # เริ่มต้นเอฟเฟคระเบิดควัน
+            
+            if not sound_played:
+                try:
+                    pygame.mixer.music.play()
+                except:
+                    pass
+                sound_played = True
+
+            # สุ่มตำแหน่งตารางสำหรับวางร่างแยกขยับได้ 9 ช่องรอบจอ
+            shadow_clones_pos = []
+            # แบ่งจอเป็นช่องสี่เหลี่ยมเพื่อกระจายตัวให้ทั่ว
+            for row in range(3):
+                for col in range(3):
+                    # ยกเว้นช่องตรงกลางไว้ให้ร่างจริงเด่นชัด
+                    if row == 1 and col == 1:
+                        continue
+                    # สุ่มเยื้องตำแหน่งเล็กน้อยไม่ให้เป็นระเบียบเกินไป
+                    offset_x = random.randint(-40, 40)
+                    offset_y = random.randint(-40, 40)
+                    pos_x = (col * (w // 3)) + offset_x
+                    pos_y = (row * (h // 3)) + offset_y
+                    shadow_clones_pos.append((pos_x, pos_y))
+    else:
+        # รีเซ็ตคลายคาถาเมื่อเอามือออก
+        effect_active = False
+        sound_played = False
+        shadow_clones_pos = []
+        smoke_radius = 0
+
+    # 6. สร้างหน้าจอแสดงผลและเอฟเฟค
+    output_frame = frame.copy()
+
+    if effect_active:
+        # สร้างภาพร่างแยกตัวเราแบบวิดีโอสดขยับได้ ย่อขนาดลง
+        clone_w, clone_h = w // 3, h // 3
+        live_clone = cv2.resize(frame, (clone_w, clone_h))
+
+        # วาดร่างแยกขยับได้ลงไปตามตำแหน่งต่างๆ
+        for (cx, cy) in shadow_clones_pos:
+            x_start = max(0, cx)
+            y_start = max(0, cy)
+            x_end = min(w, cx + clone_w)
+            y_end = min(h, cy + clone_h)
+
+            if (x_end - x_start) > 0 and (y_end - y_start) > 0:
+                crop_clone = live_clone[0:(y_end - y_start), 0:(x_end - x_start)]
+                bg_part = output_frame[y_start:y_end, x_start:x_end]
+                
+                # ผสมภาพให้จางลงเล็กน้อยเหมือนร่างเงา (Alpha Blending)
+                blended = cv2.addWeighted(bg_part, 0.3, crop_clone, 0.7, 0)
+                output_frame[y_start:y_end, x_start:x_end] = blended
+
+        # เอฟเฟควงแหวนควันระเบิดขยายตัว (Smoke Poof)
+        if smoke_radius < w:
+            # วาดวงกลมจำลองเอฟเฟคควันกระจายออกจากกลางจอ
+            cv2.circle(output_frame, (w // 2, h // 2), smoke_radius, (240, 240, 240), 20)
+            cv2.circle(output_frame, (w // 2, h // 2), int(smoke_radius * 0.7), (200, 200, 200), 10)
+            smoke_radius += 40 # ความเร็วในการขยายของควัน
+
+        # แสดงอักษรคาถาแยกเงาพันร่าง
+        cv2.putText(output_frame, "SHADOW CLONE JUTSU!!", (30, 70), 
+                    cv2.FONT_HERSHEY_TRIPLEX, 1.2, (0, 69, 255), 3, cv2.LINE_AA)
+
+    # เปิดหน้าจอ
+    cv2.imshow("Naruto Jutsu Camera", output_frame)
+
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
+pygame.mixer.quiเริ่มระบบเสียง
